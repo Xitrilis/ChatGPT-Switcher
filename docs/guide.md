@@ -75,6 +75,6 @@ test -x /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex && echo
 
 ## О ролике
 
-«Один клик» · 36 секунд · [Full HD, 60 кадров/с](https://github.com/Xitrilis/ChatGPT-Switcher/releases/download/v0.3.8/ChatGPT-Switcher-v4-1080p.mp4). В ролике и иллюстрациях показаны демонстрационные профили и значения лимитов.
+«Один клик» · 36 секунд · [Смотреть ролик](../README.md). В ролике и иллюстрациях показаны демонстрационные профили и значения лимитов.
 
 Музыка — [Best Friend](https://www.youtube.com/watch?v=grQDRC6aYFM) · SOFI TUKKER, NERVO, The Knocks и Alisa Ueno. Кадры Pexels — Mikhail Nilov ([работа за экраном](https://www.pexels.com/video/7534292/), [реакция](https://www.pexels.com/video/7534290/)), [Nothing Ahead](https://www.pexels.com/video/4873235/) и [Ivan S](https://www.pexels.com/video/7252678/).
