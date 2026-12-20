@@ -342,10 +342,20 @@ async def login(page, credentials, mode):
 CLI = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 YANDEX = "/Applications/Yandex.app/Contents/MacOS/Yandex"
 
+MONITOR_ENV_KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CHATGPT_ACCOUNT_ID")
+
 class Server:
+    def __init__(self, home=None):
+        self.home = home
+
     async def __aenter__(self):
+        env = None
+        if self.home is not None:
+            # Never redirect the main login or its final check to the monitor.
+            env = {k:v for k,v in os.environ.items() if k not in MONITOR_ENV_KEYS}
+            env["CODEX_HOME"] = str(self.home.absolute())
         self.p = await asyncio.create_subprocess_exec(CLI, "app-server", "--listen", "stdio://",
-            stdin=-1, stdout=-1, stderr=-3, limit=2**20, cwd=os.path.expanduser("~"))
+            stdin=-1, stdout=-1, stderr=-3, limit=2**20, cwd=os.path.expanduser("~"), env=env)
         self.seq = 0
         self.events = asyncio.Queue()
         self.pending = {}
@@ -379,7 +389,7 @@ class Server:
             self.pending.pop(key, None)
 
     async def init(self):
-        await self.call("initialize", clientInfo=dict(name="switcher",version="0.3.3"))
+        await self.call("initialize", clientInfo=dict(name="switcher",version="0.3.12"))
         self.p.stdin.write(b'{"method":"initialized"}\n')
 
     async def matches(self, email):
@@ -417,6 +427,9 @@ def device_block(text):
 async def switch(pw, profile, creds, safari=False, browser="yandex"):
     email = creds["email"].strip()
     if not email: return "Проверьте email в настройках."
+    if browser == "safariPrivate":
+        if not safari or not private_profile_matches(profile, email):
+            return "Проверьте соответствие аккаунта выбранному профилю."
     async with Server() as api:
         await api.init()
         if await api.matches(email):
@@ -434,7 +447,8 @@ async def switch(pw, profile, creds, safari=False, browser="yandex"):
             if safari:
                 # Private IPC to the parent app. Never send this URL to a terminal.
                 if sys.stdout.isatty(): return "Запустите вход из Switcher."
-                print(json.dumps({("nativeYandex" if browser=="nativeYandex" else "safari"):request["authUrl"]}),flush=True)
+                route = browser if browser in ("nativeYandex", "safariPrivate") else "safari"
+                print(json.dumps({route:request["authUrl"]}),flush=True)
             else:
                 emit("Ожидаю вход в браузере…")
                 async def visit():
@@ -446,7 +460,7 @@ async def switch(pw, profile, creds, safari=False, browser="yandex"):
                 try: event = await asyncio.wait_for(api.events.get(), 1)
                 except asyncio.TimeoutError:
                     if job and job.done() and job.result()=="DEVICE_LIMIT":
-                        return "Лимит устройства. Вход не выполнен."
+                        return "Вход не выполнен."
                     if page is not None and page.is_closed(): return "Окно закрыто. Вход не подтверждён."
                     continue
                 if event is None: return "Codex закрыл соединение."
@@ -485,19 +499,40 @@ async def run_switch(pw, reader, profile, creds, safari=False,browser="yandex"):
         await asyncio.gather(task,cancel,return_exceptions=True)
 
 
-def monitor_home(profile):
+def monitor_path(profile):
     from pathlib import Path
     p = Path(profile)
-    if p.name not in ("2","3","4","5") or p.parent.name!="profiles":
+    # Match the canonical positive Swift Int used by Slot. №1 is always excluded.
+    if (p.parent.name != "profiles" or not re.fullmatch(r"[1-9][0-9]{0,18}", p.name)
+            or not 2 <= int(p.name) <= sys.maxsize):
         raise ValueError("slot")
     base=p.parent.parent / "Limits"
     h=base/p.name
     if base.is_symlink() or h.is_symlink(): raise ValueError("path")
+    return h
+
+def monitor_home(profile):
+    h=monitor_path(profile)
     h.mkdir(mode=0o700, parents=True,exist_ok=True)
     os.environ["CODEX_HOME"]=str(h.absolute())
-    for k in ("OPENAI_API_KEY","CODEX_API_KEY","CODEX_ACCESS_TOKEN","CHATGPT_ACCOUNT_ID"):
+    for k in MONITOR_ENV_KEYS:
         os.environ.pop(k,None)
     return h
+
+def private_profile_matches(profile, email):
+    """A new slot needs no monitor. Keep the identity binding if it already exists."""
+    try:
+        tag = monitor_path(profile) / "verified.sha256"
+        if tag.is_symlink():
+            return False
+        if not tag.exists():
+            return True
+        if not tag.is_file() or tag.stat().st_size != 64:
+            return False
+        expected = hashlib.sha256(email.strip().casefold().encode()).hexdigest()
+        return hmac.compare_digest(tag.read_bytes(), expected.encode("ascii"))
+    except (OSError, TypeError, ValueError):
+        return False
 
 def snapshot(response):
     bucket=(response.get("rateLimitsByLimitId") or {}).get("codex") or response.get("rateLimits") or {}
@@ -512,7 +547,9 @@ def snapshot(response):
 
 async def authorize(profile,reader,cmd):
     choice=cmd.get("browser","safari" if cmd["mode"] in ("link","safari") else "yandex")
-    if choice=="nativeYandex":
+    if choice=="safariPrivate" and cmd["mode"] not in ("codex", "link"):
+        return "Частное окно доступно в режиме Codex."
+    if choice in ("nativeYandex", "safariPrivate"):
         return await run_switch(None,reader,profile,cmd["credentials"],True,choice)
     if choice=="safari":
         return await run_switch(None,reader,profile,cmd["credentials"],True)

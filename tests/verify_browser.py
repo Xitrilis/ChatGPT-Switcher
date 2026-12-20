@@ -20,6 +20,7 @@ for b in LoginBrowser.allCases {
 print("Browser selection OK")
 ''')
     subprocess.run(['swift',str(p)],check=True)
-assert 'model.browser(id)},set:{model.choose' in s
+assert 'model.browser(id) == b' in s and 'if selected { model.choose(b,id) }' in s
+assert '.disabled(!installed)' in s and 'let installed = b.available' in s
 assert 'try worker.send(link ? "link":"poll",webURL,c,browser:selectedBrowser)' in s
 assert 'let selectedBrowser=browser(id)' in s

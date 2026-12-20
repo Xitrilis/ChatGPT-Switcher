@@ -24,6 +24,10 @@ struct Slot: Codable, Identifiable {
     var id: Int
     var label: String = ""
     var configured: Bool = false
+
+    // №1 belongs to the main client. IDs are stable even when a row is removed.
+    static func supportsLimits(_ id: Int) -> Bool { id > 1 }
+    var monitored: Bool { configured && Self.supportsLimits(id) }
 }
 struct VaultError: LocalizedError {
     let status: OSStatus
@@ -89,7 +93,8 @@ final class BrowserWorker {
     private var yandexSeed=""
     private var helper:YandexHelper?
     private var nativeYandex = false
-    private var expectsSafari = false
+    private var safariRoute: LoginBrowser?
+    private var privateLauncher: PrivateSafariWindow?
     private var safariEntry: SafariEntry?
     private var safariCreds: Credentials?
     private var stopped = false
@@ -123,8 +128,9 @@ final class BrowserWorker {
             buffer.removeSubrange(...end)
             guard let dict = try? JSONSerialization.jsonObject(with: line) as? [String: String] else { continue }
             if let message = dict["status"] { report(message); continue }
-            guard (expectsSafari || nativeYandex), !stopped, let raw = dict[nativeYandex ? "nativeYandex" : "safari"] else { continue }
-            expectsSafari = false
+            guard !stopped, let route = nativeYandex ? LoginBrowser.nativeYandex : safariRoute,
+                  let raw = dict[route.rawValue] else { continue }
+            safariRoute = nil
             if nativeYandex {
                 nativeYandex = false
                 let appURL = URL(fileURLWithPath: "/Applications/Yandex.app")
@@ -142,7 +148,9 @@ final class BrowserWorker {
                             self.report("END:Яндекс не открыл страницу входа.")
                             return
                         }
-                        self.helper=YandexHelper(id:self.slotID,email:self.yandexEmail,password:self.yandexPassword,seed:self.yandexSeed,app:app)
+                        self.helper=YandexHelper(id:self.slotID,email:self.yandexEmail,password:self.yandexPassword,seed:self.yandexSeed,app:app) { [weak self] in
+                            self?.report("DEVICE_LIMIT")
+                        }
                         self.yandexSeed=""; self.yandexPassword=""
                     }
                 }
@@ -151,8 +159,12 @@ final class BrowserWorker {
             let safari = URL(fileURLWithPath: "/Applications/Safari.app")
             guard Bundle(url: safari)?.bundleIdentifier == "com.apple.Safari",
                   let url = URL(string: raw), url.scheme == "https", url.host == "auth.openai.com",
-                  url.path == "/oauth/authorize", url.user == nil, url.password == nil else {
+                  url.path == "/oauth/authorize", url.user == nil, url.password == nil, url.port == nil else {
                 stop(); report("END:Не удалось проверить Safari или адрес входа."); continue
+            }
+            if route == .safariPrivate {
+                openPrivateSafari(safari, url)
+                continue
             }
             NSWorkspace.shared.open([url], withApplicationAt: safari, configuration: NSWorkspace.OpenConfiguration()) { [weak self] app, error in
                 DispatchQueue.main.async {
@@ -168,20 +180,60 @@ final class BrowserWorker {
             }
         }
     }
+    private func openPrivateSafari(_ safari: URL, _ url: URL) {
+        report("Открываю частное окно Safari…")
+        // Opening the URL via LaunchServices would use whichever window Safari prefers.
+        NSWorkspace.shared.openApplication(at: safari, configuration: .init()) { [weak self] app, error in
+            DispatchQueue.main.async {
+                guard let self, !self.stopped else { return }
+                guard error == nil, let app, app.bundleIdentifier == "com.apple.Safari" else {
+                    self.stop()
+                    self.report("END:Не удалось запустить Safari.")
+                    return
+                }
+                let launcher = PrivateSafariWindow()
+                self.privateLauncher = launcher
+                launcher.open(app, url) { [weak self] window in
+                    guard let self, !self.stopped else { return }
+                    self.privateLauncher = nil
+                    guard let window, let creds = self.safariCreds else {
+                        self.stop()
+                        self.report("END:Не удалось подтвердить частное окно Safari. Вход остановлен.")
+                        return
+                    }
+                    self.report("Safari · оставьте частное окно активным.")
+                    self.safariEntry = SafariEntry(app, creds, self.report, boundWindow: window)
+                    self.safariEntry?.start()
+                }
+            }
+        }
+    }
     func send(_ mode: String, _ url: URL, _ credentials: Credentials, browser: LoginBrowser = .safari) throws {
         struct Command: Encodable { let mode: String; let url: String; let credentials: Credentials; let browser: String }
-        expectsSafari = (mode == "codex" || mode == "link") && browser == .safari
-        safariCreds = expectsSafari ? credentials : nil
+        let nativeSafari = (mode == "codex" || mode == "link") && (browser == .safari || browser == .safariPrivate)
+        safariRoute = nativeSafari ? browser : nil
+        safariCreds = nativeSafari ? credentials : nil
         nativeYandex = (mode == "codex" || mode == "link") && browser == .nativeYandex
         yandexPassword = nativeYandex ? credentials.password : ""
         yandexEmail = nativeYandex ? credentials.email : ""
         yandexSeed = nativeYandex ? credentials.totp : ""
-        let payload = (expectsSafari || nativeYandex) ? Credentials(email: credentials.email) : credentials
+        let payload = (nativeSafari || nativeYandex) ? Credentials(email: credentials.email) : credentials
         var data = try JSONEncoder().encode(Command(mode: mode, url: url.absoluteString, credentials: payload, browser: browser.rawValue))
         data.append(10)
         try input.fileHandleForWriting.write(contentsOf: data)
     }
-    func stop() { helper=nil; yandexSeed=""; safariEntry=nil; safariCreds=nil; stopped = true; try? input.fileHandleForWriting.close() }
+    func stop() {
+        stopped = true
+        privateLauncher?.cancel()
+        privateLauncher = nil
+        safariRoute = nil
+        safariEntry = nil
+        safariCreds = nil
+        helper = nil
+        yandexSeed = ""
+        yandexPassword = ""
+        try? input.fileHandleForWriting.close()
+    }
     deinit { output.fileHandleForReading.readabilityHandler = nil; stop() }
 }
 
@@ -276,10 +328,11 @@ struct BudgetBar: View {
 }
 
 enum LoginBrowser:String,CaseIterable {
-    case safari,yandex,nativeYandex,chrome,testing
+    case safari,safariPrivate,yandex,nativeYandex,chrome,testing
     var title:String {
         switch self {
         case .safari:return "Safari"
+        case .safariPrivate:return "Safari · инкогнито"
         case .yandex:return "Яндекс"
         case .nativeYandex:return "Яндекс · обычный"
         case .chrome:return "Chrome"
@@ -288,7 +341,7 @@ enum LoginBrowser:String,CaseIterable {
     }
     var available:Bool {
         switch self {
-        case .safari:return true
+        case .safari,.safariPrivate:return Bundle(url: URL(fileURLWithPath:"/Applications/Safari.app"))?.bundleIdentifier == "com.apple.Safari"
         case .yandex,.nativeYandex:return FileManager.default.isExecutableFile(atPath:"/Applications/Yandex.app/Contents/MacOS/Yandex")
         case .chrome:return FileManager.default.isExecutableFile(atPath:"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
         case .testing:return ((try? FileManager.default.contentsOfDirectory(atPath:support.appendingPathComponent("browsers").path)) ?? []).contains{$0.hasPrefix("chromium-") && !$0.contains("headless")}
@@ -300,7 +353,7 @@ final class Model: ObservableObject {
     @Published var notes:[Int:String]=[:]
     @Published var busy=Set<Int>()
     @Published var now=Date().timeIntervalSince1970
-    var limited=Set((UserDefaults.standard.array(forKey:"deviceLimits30") as? [Int] ?? []).filter{(2...5).contains($0)}) {
+    @Published var limited=Set((UserDefaults.standard.array(forKey:"deviceLimits30") as? [Int] ?? []).filter(Slot.supportsLimits)) {
         didSet { prefs.set(Array(limited),forKey:"deviceLimits30") }
     }
     var links=[Int]()
@@ -309,8 +362,26 @@ final class Model: ObservableObject {
     var pollDeferred=false
     var clockTimer:Timer?
     var linking:Int?
-    private var deviceDenied=false
-    var ids:[Int] {slots.filter{$0.configured && (2...5).contains($0.id)}.map{$0.id}}
+    private var pollQueue = [Int]()
+    private var dispatchingPolls = false
+    private static let parallelPolls = 3
+    var ids: [Int] { slots.filter(\.monitored).map(\.id) }
+    @Published private(set) var failedLoginRow: Int?
+    private var failureTimer: Timer?
+    private func showFailedLogin(_ id: Int) {
+        status = ""
+        failureTimer?.invalidate()
+        failedLoginRow = id
+        failureTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+            self?.failedLoginRow = nil
+            self?.failureTimer = nil
+        }
+    }
+    private func markDeviceLimit(_ id: Int) {
+        limited.insert(id)
+        notes[id] = nil
+        showFailedLogin(id)
+    }
     func startLimits(){
         if let d=prefs.data(forKey:"limits30"),let cached=try? JSONDecoder().decode([String:Usage].self,from:d){usage=cached}
         refreshLimits()
@@ -319,19 +390,37 @@ final class Model: ObservableObject {
             guard let self else{return}
             self.now=Date().timeIntervalSince1970
             if self.pollDeferred {self.refreshLimits()}
+            else if !self.pollQueue.isEmpty { self.dispatchPolls() }
         }
     }
     func refreshLimits(){
         guard pending==nil,!restarting,links.isEmpty else{pollDeferred=true;return}
         pollDeferred=false
-        for id in ids where !busy.contains(id){
-            if limited.contains(id) && usage[String(id)]==nil {notes[id]="Лимит устройства";continue}
-            fetch(id,false)
+        guard busy.isEmpty else { return }
+        pollQueue = ids.reversed()
+        dispatchPolls()
+    }
+    // Limit background processes, irrespective of the number of saved rows.
+    // A row without an existing link never starts a browser or requests credentials.
+    private func dispatchPolls() {
+        guard !dispatchingPolls, pending == nil, !restarting, links.isEmpty else { return }
+        dispatchingPolls = true
+        defer { dispatchingPolls = false }
+        while busy.count < Self.parallelPolls, let id = pollQueue.popLast() {
+            guard slots.contains(where: { $0.id == id && $0.monitored }) else { continue }
+            if limited.contains(id) { continue }
+            let marker = support.appendingPathComponent("Limits/\(id)/verified.sha256")
+            guard FileManager.default.fileExists(atPath: marker.path) else {
+                if notes[id] != "Нет подключения" { notes[id] = "Нет подключения" }
+                continue
+            }
+            fetch(id, false)
         }
     }
     func connect(_ list:[Int]){
         guard pending==nil,busy.isEmpty,!restarting else{return}
-        links=list.filter{ids.contains($0)}
+        let eligible = Set(ids)
+        links = list.filter { eligible.contains($0) && (list.count == 1 || !limited.contains($0)) }
         nextLink()
     }
     func nextLink(){
@@ -341,6 +430,11 @@ final class Model: ObservableObject {
     func fetch(_ id:Int,_ link:Bool){
         guard ids.contains(id), !busy.contains(id) else{return}
         let selectedBrowser=browser(id)
+        if link && selectedBrowser == .safariPrivate && !AXIsProcessTrusted() {
+            links.removeAll()
+            status = Self.accessHint
+            return
+        }
         if link && !selectedBrowser.available {
             status="Выбранный браузер недоступен."
             notes[id]="Нет браузера"
@@ -348,17 +442,15 @@ final class Model: ObservableObject {
             return
         }
         busy.insert(id)
-        if link { deviceDenied=false;pending=id;linking=id;status="№\(id) · Подключаю лимиты через \(selectedBrowser.title)…" }
+        if link { pending=id;linking=id;status="№\(id) · Подключаю лимиты через \(selectedBrowser.title)…" }
         do {
             let c=link ? try Vault.read(id) : Credentials()
             let worker=try BrowserWorker(id:id){[weak self] line in
                 guard let self,self.monitors[id] != nil else{return}
                 if line.hasPrefix("END:"){self.finished(id,String(line.dropFirst(4)))}
                 else if link && line=="DEVICE_LIMIT" {
-                    self.deviceDenied=true
-                    self.monitors[id]?.stop()
-                    self.limited.insert(id)
-                    self.status="Лимит платных аккаунтов на устройстве."
+                    self.links.removeAll()
+                    self.finished(id, "device")
                 }
                 else if link {self.status="№\(id) · "+line}
             }
@@ -374,6 +466,15 @@ final class Model: ObservableObject {
         monitors.removeValue(forKey:id)?.stop()
         busy.remove(id)
         now=Date().timeIntervalSince1970
+        defer { if !pollQueue.isEmpty { dispatchPolls() } }
+        // A previous background poll cannot supersede a newer sign-in result.
+        if linking != id && limited.contains(id) { return }
+        if result == "device" {
+            linking = nil
+            pending = nil
+            markDeviceLimit(id)
+            return
+        }
         if result.hasPrefix("data:"),let u=try? JSONDecoder().decode(Usage.self,from:Data(result.dropFirst(5).utf8)){
             limited.remove(id)
             usage[String(id)]=u
@@ -382,11 +483,10 @@ final class Model: ObservableObject {
         }else{
             notes[id]=["unlinked":"Нет подключения","login":"Войти снова","wrong":"Проверьте аккаунт","empty":"Нет данных","offline":"Нет ответа"][result] ?? "Вход не завершён"
         }
-        if limited.contains(id) && usage[String(id)]==nil {notes[id]="Лимит устройства"}
         if linking==id {
             linking=nil;pending=nil
-            status="№\(id) · \(browser(id).title) · "+(deviceDenied ? "Достигнут лимит платных аккаунтов OpenAI на этом устройстве." : result.hasPrefix("login:") ? String(result.dropFirst(6)) : notes[id] ?? "Лимиты получены")
-            if notes[id] == nil && !deviceDenied { notify("Лимиты №\(id) подключены") }
+            status="№\(id) · \(browser(id).title) · "+(result.hasPrefix("login:") ? String(result.dropFirst(6)) : notes[id] ?? "Лимиты получены")
+            if notes[id] == nil { notify("Лимиты №\(id) подключены") }
             if !links.isEmpty {nextLink()} else {NSApp.activate(ignoringOtherApps:true)}
         }
     }
@@ -418,10 +518,11 @@ final class Model: ObservableObject {
         return (prefs.object(forKey:"safari023") as? Bool) == false ? .yandex : .safari
     }
     func choose(_ b:LoginBrowser,_ id:Int){
-        guard (2...5).contains(id), b.available,pending==nil else{return}
+        guard ids.contains(id), b.available,pending==nil else{return}
         choices[String(id)]=b.rawValue
         status=""
     }
+    static let accessHint = "Разрешите Switcher управлять Safari в настройках macOS. Если доступ уже включён, выключите и включите его снова."
     @Published var verified = false
     @Published var autoRestart = (UserDefaults.standard.object(forKey:"restartOnChange") as? Bool) ?? true {
         didSet { prefs.set(autoRestart,forKey:"restartOnChange") }
@@ -478,9 +579,11 @@ final class Model: ObservableObject {
     }
     func persist() { if let d = try? JSONEncoder().encode(slots) { prefs.set(d, forKey: "slots") } }
     func add() {
-        let id = (slots.map(\.id).max() ?? 1) + 1
-        let slot = Slot(id: id)
-        slots.append(slot); persist(); editing = slot
+        guard editing == nil else { return }
+        let last = max(1, slots.map(\.id).max() ?? 1)
+        guard last < Int.max else { status = "Не удалось назначить номер аккаунта."; return }
+        // A cancelled sheet should not leave a new empty row in a long list.
+        editing = Slot(id: last + 1)
     }
     func save(slot: Slot, value: Credentials, label: String) throws {
         if slot.configured {
@@ -491,10 +594,15 @@ final class Model: ObservableObject {
         }
         try Vault.save(value, slot.id)
         keyStates[String(slot.id)]=Self.keyState(value)
-        if let i = slots.firstIndex(where: { $0.id == slot.id }) {
-            slots[i].label = label; slots[i].configured = true
-        }
-        persist(); editing = nil; notify("Аккаунт №\(slot.id) сохранён")
+        storeRow(id: slot.id, label: label)
+        notify("Аккаунт №\(slot.id) сохранён")
+    }
+    private func storeRow(id: Int, label: String) {
+        let row = Slot(id: id, label: label, configured: true)
+        if let i = slots.firstIndex(where: { $0.id == id }) { slots[i] = row }
+        else { slots.append(row) }
+        persist()
+        editing = nil
     }
     func remove(_ slot: Slot) {
         let alert = NSAlert()
@@ -507,13 +615,14 @@ final class Model: ObservableObject {
         }
         do {
             guard !busy.contains(slot.id) else{status="Дождитесь обновления лимитов.";return}
-            if (2...5).contains(slot.id) {
+            if Slot.supportsLimits(slot.id) {
                 let dir=support.appendingPathComponent("Limits/\(slot.id)")
                 if FileManager.default.fileExists(atPath:dir.path){try FileManager.default.removeItem(at:dir)}
                 usage[String(slot.id)]=nil;notes[slot.id]=nil
                 prefs.set(try? JSONEncoder().encode(usage),forKey:"limits30")
             }
             try Vault.remove(slot.id)
+            pollQueue.removeAll { $0 == slot.id }
             choices[String(slot.id)]=nil
             limited.remove(slot.id)
             keyStates[String(slot.id)]=nil
@@ -586,6 +695,10 @@ final class Model: ObservableObject {
     }
     func openBrowser(id: Int, mode: String, url: URL) {
         do {
+            if mode == "codex" && browser(id) == .safariPrivate {
+                guard ids.contains(id) else { return }
+                guard AXIsProcessTrusted() else { status = Self.accessHint; return }
+            }
             if mode=="codex" && !browser(id).available {
                 status="Выбранный браузер не установлен. Выберите другой в строке аккаунта."
                 return
@@ -600,7 +713,7 @@ final class Model: ObservableObject {
                     if text.hasPrefix("END:") {
                         self.pending = nil
                         self.verified = text.hasPrefix("END:OK:")
-                        if self.verified { self.limited.remove(id);if self.notes[id]=="Лимит устройства"{self.notes[id]=nil} }
+                        if self.verified { self.limited.remove(id); self.failedLoginRow = nil }
                         if !self.verified { self.status = "№\(id) · " + String(text.dropFirst(4)) }
                         self.workers.removeValue(forKey: -id)?.stop()
                         if text.hasPrefix("END:OK:CHANGED:") {
@@ -611,10 +724,10 @@ final class Model: ObservableObject {
                         }
                         NSApp.activate(ignoringOtherApps: true)
                     } else if text=="DEVICE_LIMIT" {
-                        self.limited.insert(id)
-                        self.notes[id]="Лимит устройства"
-                        self.workers[-id]?.stop()
-                        self.status="Лимит платных аккаунтов на устройстве."
+                        self.pending = nil
+                        self.verified = false
+                        self.workers.removeValue(forKey: -id)?.stop()
+                        self.markDeviceLimit(id)
                     } else { self.status = "№\(id) · " + text }
                 }
                 workers[-id] = worker
@@ -634,7 +747,7 @@ final class Model: ObservableObject {
             status = mode == "codex" ? "Проверяю сессию Codex…" : "Открываю изолированный профиль №\(id)…"
         } catch { workers[-id]?.stop(); workers[-id] = nil; pending = nil; status = "Не удалось запустить профиль: \(error.localizedDescription)" }
     }
-    func stop() { pollTimer?.invalidate();clockTimer?.invalidate();monitors.values.forEach{$0.stop()};workers.values.forEach { $0.stop() } }
+    func stop() { pollTimer?.invalidate();clockTimer?.invalidate();failureTimer?.invalidate();pollQueue.removeAll();links.removeAll();monitors.values.forEach{$0.stop()};workers.values.forEach { $0.stop() } }
 }
 
 struct Editor: View {
@@ -700,7 +813,21 @@ private enum SwitcherLayout {
     static let actions: CGFloat = 28
     static let height: CGFloat = 76
     static let spacing: CGFloat = 10
-    static let windowHeight: CGFloat = 474
+    static let minimumHeight: CGFloat = 338
+    // Match the original four-card window. Reserve room for the title bar,
+    // toolbar, column names and the list's shadow insets.
+    static func preferredHeight(rows: Int) -> CGFloat {
+        max(minimumHeight, 474 + (CGFloat(rows) - 4) * (height + spacing))
+    }
+
+    static func fittedFrame(_ frame: NSRect, rows: Int, screen: NSRect) -> NSRect {
+        let bounds = screen.insetBy(dx: 0, dy: 12)
+        var result = frame
+        result.size.height = min(preferredHeight(rows: rows), max(minimumHeight, bounds.height))
+        // Keep the toolbar still when possible, lifting the window above the Dock when needed.
+        result.origin.y = max(bounds.minY, min(frame.maxY, bounds.maxY) - result.height)
+        return result
+    }
 
     static func accountWidth(_ width: CGFloat) -> CGFloat {
         min(290, max(205, (width - inset * 2) * 0.30))
@@ -775,8 +902,8 @@ private struct AccountRow: View {
 
     private var id: Int { slot.id }
     private var name: String { slot.label.isEmpty ? "Аккаунт" : slot.label }
-    private var tracked: Bool { model.mode == "codex" && model.ids.contains(id) }
-    private var usage: Usage? { model.usage[String(id)] }
+    private var tracked: Bool { model.mode == "codex" && slot.monitored }
+    private var usage: Usage? { model.limited.contains(id) ? nil : model.usage[String(id)] }
     private var note: String? { model.notes[id] }
     private var stale: Bool { usage.map { model.now - $0.at > 660 || note != nil } ?? false }
     private var locked: Bool { model.pending != nil || model.restarting || model.checking }
@@ -786,8 +913,7 @@ private struct AccountRow: View {
         return model.mode == "codex" ? "Войти в аккаунт №\(id)" : "Открыть аккаунт №\(id) в браузере"
     }
     private var connectLabel: String {
-        if model.limited.contains(id) {return "Проверить доступ"}
-        return usage == nil ? "Подключить лимиты" : "Войти снова"
+        usage == nil ? "Подключить лимиты" : "Войти снова"
     }
 
     var body: some View {
@@ -850,11 +976,16 @@ private struct AccountRow: View {
 
     private var browserMenu: some View {
         Menu {
-            Picker("Браузер №\(id)", selection:Binding(get:{model.browser(id)},set:{model.choose($0,id)})) {
-                ForEach(LoginBrowser.allCases, id: \.self) { b in
-                    Text(b.available ? b.title : b.title + " · нет").tag(b).disabled(!b.available)
+            // An inline macOS Picker ignores disabled() on individual choices.
+            ForEach(LoginBrowser.allCases, id: \.self) { b in
+                let installed = b.available
+                Toggle(isOn: Binding(get: { model.browser(id) == b }, set: { selected in
+                    if selected { model.choose(b,id) }
+                })) {
+                    Text(installed ? b.title : b.title + " · нет")
                 }
-            }.pickerStyle(.inline).labelsHidden()
+                .disabled(!installed)
+            }
         } label: {
             Text(model.browser(id).title).font(.system(size: 12)).lineLimit(1)
         }
@@ -868,7 +999,10 @@ private struct AccountRow: View {
     }
 
     @ViewBuilder private var limits: some View {
-        if let usage, !usage.windows.isEmpty {
+        if model.failedLoginRow == id && model.pending == nil {
+            Text("Вход не выполнен").font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+        } else if let usage, !usage.windows.isEmpty {
             let cells = periods.cells(usage.windows)
             HStack(spacing: SwitcherLayout.gap) {
                 ForEach(cells.indices,id: \.self) { index in
@@ -983,6 +1117,7 @@ private extension View {
 
 struct MainView: View {
     @ObservedObject var model: Model
+    var fitWindow: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @StoredState private var needsAccess = !AXIsProcessTrusted()
@@ -993,10 +1128,10 @@ struct MainView: View {
         model.ids.filter{!model.limited.contains($0) && (model.usage[String($0)] == nil || model.notes[$0]=="Войти снова")}
     }
     private var warnAccess: Bool {
-        needsAccess && codex && model.ids.contains { [.safari,.nativeYandex].contains(model.browser($0)) }
+        needsAccess && codex && model.ids.contains { [.safari,.safariPrivate,.nativeYandex].contains(model.browser($0)) }
     }
     private var periods: Periods {
-        Periods(model.ids.flatMap { model.usage[String($0)]?.windows ?? [] })
+        Periods(model.ids.filter { !model.limited.contains($0) }.flatMap { model.usage[String($0)]?.windows ?? [] })
     }
     var body: some View {
         GeometryReader { box in
@@ -1021,18 +1156,29 @@ struct MainView: View {
                         Button("Добавить аккаунт") {model.add()}.buttonStyle(.borderedProminent).disabled(locked)
                     }
                 } else {
-                    ScrollView {
-                        VStack(spacing:SwitcherLayout.spacing) {
-                            ForEach(model.slots) { slot in
-                                AccountRow(model:model,slot:slot,accountWidth:width,periods:columns)
-                            }
-                        }.padding(.horizontal,SwitcherLayout.inset).padding(.top, 6).padding(.bottom, 18)
+                    ScrollViewReader { reader in
+                        ScrollView(.vertical) {
+                            LazyVStack(spacing: SwitcherLayout.spacing) {
+                                ForEach(model.slots) { slot in
+                                    AccountRow(model:model,slot:slot,accountWidth:width,periods:columns)
+                                }
+                                // Scroll to the margin, not the edge of the final card.
+                                Color.clear.frame(height: 18 - SwitcherLayout.spacing)
+                                    .accessibilityHidden(true).id("accountListEnd")
+                            }.padding(.horizontal,SwitcherLayout.inset).padding(.top, 6)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .scrollIndicatorsFlash(onAppear: true)
+                        .onChange(of: model.slots.count) { old, new in
+                            if new > old { reader.scrollTo("accountListEnd", anchor: .bottom) }
+                        }
                     }
-                    .scrollBounceBehavior(.basedOnSize)
                 }
             }
         }
-        .frame(minWidth: 700,idealWidth: 792,minHeight: 338,idealHeight: SwitcherLayout.windowHeight)
+        .frame(minWidth: 700, idealWidth: 792, minHeight: SwitcherLayout.minimumHeight,
+               idealHeight: SwitcherLayout.preferredHeight(rows: model.slots.count))
+        .onChange(of: model.slots.count) { fitWindow() }
         .background {
             ZStack {
                 if !opaque { Rectangle().fill(.ultraThinMaterial) }
@@ -1046,6 +1192,7 @@ struct MainView: View {
         .sheet(item: $model.editing) { slot in Editor(model: model, slot: slot) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             needsAccess = !AXIsProcessTrusted()
+            if !needsAccess && model.status == Model.accessHint { model.status = "" }
         }
 
     }
@@ -1095,14 +1242,15 @@ struct MainView: View {
         .font(.system(size:15,weight:.medium))
         .frame(height: 36)
     }
+    private func showAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
     private var settings: some View {
         Menu {
             if warnAccess {
-                Button("Разрешить автоввод в macOS…") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
+                Button("Разрешить автоввод в macOS…", action: showAccessSettings)
                 Divider()
             }
             Toggle("Перезапускать ChatGPT после смены аккаунта",isOn:$model.autoRestart)
@@ -1143,6 +1291,9 @@ struct MainView: View {
             } else if model.restarting {
                 Button("Отменить перезапуск") { model.stopRestart() }.disabled(model.restartTimer == nil)
             } else if !model.checking {
+                if model.status == Model.accessHint {
+                    Button("Открыть настройки…", action: showAccessSettings)
+                }
                 Button { model.status="" } label: {Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}
                     .buttonStyle(.plain).accessibilityLabel("Скрыть сообщение")
             }
@@ -1150,17 +1301,40 @@ struct MainView: View {
         .background(.regularMaterial, in:RoundedRectangle(cornerRadius:12,style:.continuous))
     }
 }
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model = Model()
     var window: NSWindow?
+    private var manualHeight = false
+
+    private func fitWindow() {
+        guard let w = window, let screen = w.screen ?? NSScreen.main,
+              !manualHeight, !w.inLiveResize, !w.styleMask.contains(.fullScreen),
+              w.attachedSheet == nil else { return }
+        let frame = SwitcherLayout.fittedFrame(w.frame, rows: model.slots.count, screen: screen.visibleFrame)
+        if frame != w.frame { w.setFrame(frame, display: true) }
+    }
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard let w = window, let screen = w.screen else { return }
+        let fit = SwitcherLayout.fittedFrame(w.frame, rows: model.slots.count, screen: screen.visibleFrame)
+        manualHeight = abs(w.frame.height - fit.height) > 1
+    }
+    func windowDidChangeScreen(_ notification: Notification) { fitWindow() }
+    func windowDidEndSheet(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.fitWindow() }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let w = NSWindow(contentViewController: NSHostingController(rootView: MainView(model: model)))
+        let view = MainView(model: model, fitWindow: { [weak self] in self?.fitWindow() })
+        let w = NSWindow(contentViewController: NSHostingController(rootView: view))
         w.title = "ChatGPT Switcher"; w.titlebarAppearsTransparent = true
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         w.titlebarSeparatorStyle = .none
-        w.setContentSize(NSSize(width:792,height:SwitcherLayout.windowHeight))
-        w.isReleasedWhenClosed = false; w.center(); window = w
+        w.setContentSize(NSSize(width: 792, height: SwitcherLayout.minimumHeight))
+        w.isReleasedWhenClosed = false
+        window = w
+        w.delegate = self
+        fitWindow()
+        w.center()
         let menu = NSMenu(); let item = NSMenuItem(); menu.addItem(item)
         let appMenu = NSMenu(); item.submenu = appMenu
         appMenu.addItem(withTitle: "О ChatGPT Switcher", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
@@ -1229,6 +1403,14 @@ private func mfaStatus(_ text:String, sent:Bool)->String? {
     return sent ? "Код отправлен. Ожидаю подтверждения OpenAI…" : nil
 }
 
+private func deviceLimitNotice(_ message: String) -> Bool {
+    let text = message.lowercased().replacingOccurrences(of: "ё", with: "е")
+    return text.contains("достигнут лимит платных") ||
+        text.contains("лимит учетных записей с платной подпиской") ||
+        text.contains("device limit reached") ||
+        (text.contains("paid account") && text.contains("limit"))
+}
+
 private class BrowserAX {
     func attr(_ el:AXUIElement,_ name:String)->CFTypeRef? {
         var v:CFTypeRef?
@@ -1252,6 +1434,7 @@ private class BrowserAX {
 
 private final class SafariEntry: BrowserAX {
     let app:NSRunningApplication
+    private let boundWindow:AXUIElement?
     let creds:Credentials
     let status:(String)->Void
     var sent=Set<String>()
@@ -1260,8 +1443,9 @@ private final class SafariEntry: BrowserAX {
     var last=""
     var timer:Timer?
     var tab:AXUIElement?
-    init(_ app:NSRunningApplication,_ creds:Credentials,_ status:@escaping(String)->Void) {
+    init(_ app:NSRunningApplication,_ creds:Credentials,_ status:@escaping(String)->Void, boundWindow:AXUIElement? = nil) {
         self.app=app;self.creds=creds;self.status=status
+        self.boundWindow=boundWindow
     }
     deinit { timer?.invalidate() }
     func start(){
@@ -1277,10 +1461,14 @@ private final class SafariEntry: BrowserAX {
         let root=AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root,0.35)
         guard let w=attr(root,"AXFocusedWindow"),CFGetTypeID(w)==AXUIElementGetTypeID() else{return}
+        if let boundWindow, !CFEqual(boundWindow,w) {
+            note("Вернитесь в частное окно Safari. Автоввод приостановлен.")
+            return
+        }
         let webs=nodes(w as! AXUIElement,stop:"AXWebArea").filter{str($0,"AXRole")=="AXWebArea"}
         guard webs.count==1,let web=webs.first,let u=origin(web) else{return}
         let pageTitle=(str(web,"AXTitle")+" "+str(web,"AXDescription")+str(w as! AXUIElement,"AXTitle")).lowercased()
-        if pageTitle.contains("достигнут лимит платных") || (pageTitle.contains("paid account") && pageTitle.contains("limit")) {
+        if deviceLimitNotice(pageTitle) {
             note("DEVICE_LIMIT");return
         }
         let path=u.path.lowercased()
@@ -1297,6 +1485,7 @@ private final class SafariEntry: BrowserAX {
             return (title.isEmpty ? str(e,"AXDescription"):title).lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
         }
         let text=items.filter{["AXStaticText","AXButton","AXHeading","AXTextField"].contains(str($0,"AXRole")) && str($0,"AXSubrole") != "AXSecureTextField"}.map{str($0,"AXValue")+" "+label($0)}.joined(separator:" ").lowercased()
+        if deviceLimitNotice(text) { note("DEVICE_LIMIT"); return }
         let emails=Set(text.split{ $0.isWhitespace || ",;()<>".contains($0) }.map{String($0)}.filter{$0.contains("@")})
         let target=creds.email.lowercased()
         func press(_ names:[String],_ step:String) {
@@ -1390,6 +1579,97 @@ private final class SafariEntry: BrowserAX {
     }
 }
 
+// Only a freshly created private window is eligible. An ordinary tab, a window
+// restored by Safari or an existing private window must never receive the URL.
+private final class PrivateSafariWindow: BrowserAX {
+    private var timer: Timer?
+    private var previous: [AXUIElement]?
+    private var candidate: AXUIElement?
+    private var deadline = ProcessInfo.processInfo.systemUptime
+
+    deinit { cancel() }
+    func cancel() { timer?.invalidate(); timer = nil }
+
+    static func isPrivate(title: String, fieldLabel: String) -> Bool {
+        let title = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = fieldLabel.lowercased()
+        return (title.hasSuffix("частный доступ") && label.contains("частном окне")) ||
+            (title.hasSuffix("private browsing") && label.contains("private"))
+    }
+
+    func open(_ app: NSRunningApplication, _ url: URL, completion: @escaping (AXUIElement?) -> Void) {
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.35)
+        deadline = ProcessInfo.processInfo.systemUptime + 10
+        timer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            func finish(_ window: AXUIElement?) {
+                self.cancel()
+                completion(window)
+            }
+            guard ProcessInfo.processInfo.systemUptime < self.deadline,
+                  !app.isTerminated, app.bundleIdentifier == "com.apple.Safari",
+                  AXIsProcessTrusted() else { finish(nil); return }
+            guard app.isActive, let windows = self.attr(root,"AXWindows") as? [AXUIElement] else { return }
+            guard let previous = self.previous else {
+                guard let command = self.privateCommand(root) else { return }
+                self.previous = windows
+                if AXUIElementPerformAction(command, kAXPressAction as CFString) != .success { finish(nil) }
+                return
+            }
+            let fresh = windows.filter { w in !previous.contains { CFEqual($0, w) } }
+            if fresh.isEmpty && self.candidate == nil { return }
+            guard fresh.count == 1, let window = fresh.first else { finish(nil); return }
+            if let candidate = self.candidate, !CFEqual(candidate, window) { finish(nil); return }
+            self.candidate = window
+            guard let field = self.privateAddressField(window),
+                  self.focused(root, app, window, field) else { return }
+            guard let value = self.attr(field,"AXValue") as? String, value.isEmpty,
+                  AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, url.absoluteString as CFString) == .success,
+                  self.str(field,"AXValue") == url.absoluteString,
+                  self.focused(root, app, window, field) else { finish(nil); return }
+            // No clipboard, URL on the command line or system-wide key events.
+            guard let down = CGEvent(keyboardEventSource:nil,virtualKey:36,keyDown:true),
+                  let up = CGEvent(keyboardEventSource:nil,virtualKey:36,keyDown:false) else { finish(nil); return }
+            down.flags = []; up.flags = []
+            down.postToPid(app.processIdentifier)
+            up.postToPid(app.processIdentifier)
+            finish(window)
+        }
+    }
+
+    private func focused(_ root: AXUIElement, _ app: NSRunningApplication,
+                         _ window: AXUIElement, _ field: AXUIElement) -> Bool {
+        guard app.isActive, let active = attr(root, "AXFocusedWindow"), CFEqual(active, window),
+              attr(field,"AXFocused") as? Bool == true else { return false }
+        return true
+    }
+
+    private func children(_ element: AXUIElement) -> [AXUIElement] {
+        attr(element,"AXChildren") as? [AXUIElement] ?? []
+    }
+
+    private func privateCommand(_ root: AXUIElement) -> AXUIElement? {
+        guard let bar = attr(root,"AXMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
+        let menus = children(bar as! AXUIElement).flatMap(children).filter { str($0,"AXIdentifier") == "SafariFileMenu" }
+        let commands = menus.flatMap(children).filter {
+            str($0,"AXRole") == "AXMenuItem" && str($0,"AXIdentifier") == "NewPrivateWindow" &&
+            attr($0,"AXEnabled") as? Bool == true
+        }
+        return commands.count == 1 ? commands.first : nil
+    }
+
+    private func privateAddressField(_ window: AXUIElement) -> AXUIElement? {
+        let toolbars = children(window).filter { str($0,"AXRole") == "AXToolbar" }
+        let fields = toolbars.flatMap { nodes($0,stop:"AXWebArea") }.filter {
+            str($0,"AXRole") == "AXTextField" && str($0,"AXIdentifier") == "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"
+        }
+        guard fields.count == 1, let field = fields.first else { return nil }
+        let label = ["AXDescription","AXTitle","AXHelp","AXRoleDescription"].map { str(field,$0) }.joined(separator:" ")
+        return Self.isPrivate(title: str(window,"AXTitle"), fieldLabel: label) ? field : nil
+    }
+}
+
 private func yandexOTPPage(_ url:URL, text:String, label:String) -> Bool {
     guard url.scheme=="https", url.host=="auth.openai.com", url.port==nil,
           url.user==nil, url.password==nil,
@@ -1443,14 +1723,16 @@ private final class YandexEntry: BrowserAX {
         AXUIElementSetAttributeValue(root,"AXManualAccessibility" as CFString,kCFBooleanTrue)
         guard let w=attr(root,"AXFocusedWindow"),CFGetTypeID(w)==AXUIElementGetTypeID() else{return nil}
         let webs=nodes(w as! AXUIElement,stop:"AXWebArea").filter{str($0,"AXRole")=="AXWebArea"}
-        guard webs.count==1,let web=webs.first,let url=origin(web),
-              url.path.hasPrefix("/log-in") || url.path.hasPrefix("/mfa") || (url.path.contains("codex") && url.path.contains("consent")) else{return nil}
+        guard webs.count==1,let web=webs.first,let url=origin(web) else{return nil}
+        if deviceLimitNotice(str(web,"AXTitle") + " " + str(web,"AXDescription")) { return "DEVICE_LIMIT" }
+        guard url.path.hasPrefix("/log-in") || url.path.hasPrefix("/mfa") || (url.path.contains("codex") && url.path.contains("consent")) else{return nil}
         let items=(attr(web,"AXChildren") as? [AXUIElement] ?? []).flatMap {nodes($0,stop:"AXWebArea")}
         guard items.count<240 else{return nil}
         let fields=items.filter{str($0,"AXRole")=="AXTextField"}
         let text=items.filter{["AXStaticText","AXHeading"].contains(str($0,"AXRole"))}.map{
             str($0,"AXValue")+" "+str($0,"AXTitle")+" "+str($0,"AXDescription")
         }.joined(separator:" ").lowercased()
+        if deviceLimitNotice(text) { return "DEVICE_LIMIT" }
         var addresses=Set(text.split{ $0.isWhitespace || ",;()<>".contains($0) }.map(String.init).filter{$0.contains("@")})
         if url.path=="/log-in" || url.path=="/log-in/password" {
             for f in fields where str(f,"AXSubrole") != "AXSecureTextField" {
@@ -1545,6 +1827,7 @@ private final class YandexEntry: BrowserAX {
 
 private final class YandexHelper {
     private let entry:YandexEntry
+    private let onDeviceLimit: () -> Void
     private var message="Сверьте почту и адрес auth.openai.com"
     private var nextScan=Date.distantPast
     private let panel = NSPanel(contentRect: NSRect(x:0,y:0,width:318,height:120),
@@ -1559,7 +1842,9 @@ private final class YandexHelper {
     private var waiting=false
     private var until = 0
 
-    init(id:Int, email:String, password:String="", seed:String, app:NSRunningApplication) {
+    init(id:Int, email:String, password:String="", seed:String, app:NSRunningApplication,
+         onDeviceLimit: @escaping () -> Void = {}) {
+        self.onDeviceLimit = onDeviceLimit
         entry=YandexEntry(email:email,password:password)
         if validSeed(seed) && !AXIsProcessTrusted() {
             _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
@@ -1615,7 +1900,14 @@ private final class YandexHelper {
         let now=Int(Date().timeIntervalSince1970)
         if app.isActive && Date()>=nextScan {
             nextScan=Date().addingTimeInterval(0.75)
-            if let result=entry.fill(app,seed:seed) { message=result }
+            if let result=entry.fill(app,seed:seed) {
+                if result == "DEVICE_LIMIT" {
+                    close()
+                    onDeviceLimit()
+                    return
+                }
+                message=result
+            }
         }
         if !app.isActive || now>=until || until-now>15 {
             until=0

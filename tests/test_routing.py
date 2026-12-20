@@ -15,12 +15,12 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(browser.device_block("You reached your weekly limit"))
     async def test_link_and_switch(self):
         for mode in ("link","codex"):
-            for selected in ("safari","nativeYandex","yandex","chrome","testing"):
+            for selected in ("safari","safariPrivate","nativeYandex","yandex","chrome","testing"):
                 with patch.object(browser,'run_switch',new_callable=AsyncMock) as switch, patch('playwright.async_api.async_playwright') as start:
                     await browser.authorize("fake",None,dict(mode=mode,browser=selected,credentials={}))
                     args=switch.await_args.args
-                    if selected in ("safari","nativeYandex"):
-                        if selected=="nativeYandex": self.assertEqual(args[5],selected)
+                    if selected in ("safari","safariPrivate","nativeYandex"):
+                        if selected!="safari": self.assertEqual(args[5],selected)
                         self.assertTrue(args[4])
                         start.assert_not_called()
                     else:

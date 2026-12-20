@@ -27,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'printf "\nInstallation failed. See the error above.\nBuild log: %s\n" "$LOG"; read -r -p "Press Enter to close... " || true' ERR
-printf '\nChatGPT Switcher 0.3.8 - local installer\n\n'
+printf '\nChatGPT Switcher 0.3.12 - local installer\n\n'
 if [ "$(uname -s)" != Darwin ]; then echo 'This installer must be run on macOS.'; exit 1; fi
 MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
 if [ "$MAJOR" -lt 14 ]; then echo 'macOS 14 Sonoma or newer is required.'; exit 1; fi
@@ -47,7 +47,7 @@ STAGE="$(mktemp -d "$APPS/.switcher-build.XXXXXX")"
 BUILD="$STAGE/ChatGPT Switcher.app"
 mkdir -p "$BUILD/Contents/MacOS" "$BUILD/Contents/Resources"
 {
-  printf 'ChatGPT Switcher 0.3.8\n'
+  printf 'ChatGPT Switcher 0.3.12\n'
   /usr/bin/sw_vers
   printf 'Architecture: %s\n' "$(uname -m)"
   printf 'Developer directory: %s\n' "$(/usr/bin/xcode-select -p)"
