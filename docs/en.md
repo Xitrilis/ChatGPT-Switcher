@@ -12,7 +12,7 @@
 <p align="center">
   <strong><a href="https://github.com/Xitrilis/ChatGPT-Switcher/releases/download/v0.3.8/ChatGPT-Switcher-0.3.8.zip">Download for macOS</a></strong>
   &nbsp; · &nbsp; <a href="https://github.com/Xitrilis/ChatGPT-Switcher/releases/tag/v0.3.8">Release 0.3.8</a>
-  &nbsp; · &nbsp; <a href="https://github.com/Xitrilis/ChatGPT-Switcher/releases/download/v0.3.8/ChatGPT-Switcher-v4-1080p.mp4">Watch in Full HD</a>
+    &nbsp; · &nbsp; <a href="../README.md">Watch demo</a>
   &nbsp; · &nbsp; <a href="../README.md">Русский</a>
 </p>
 
