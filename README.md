@@ -16,7 +16,11 @@
   &nbsp; · &nbsp; <a href="docs/en.md">English</a>
 </p>
 
-https://github.com/user-attachments/assets/4aab8b60-66a4-4d34-bb17-cf65e0ffc387
+
+
+https://github.com/user-attachments/assets/2ef65a43-47d3-4ee8-b8d9-8598418122aa
+
+
 
 <p align="center">
   <a href="https://github.com/Xitrilis/ChatGPT-Switcher/releases/download/v0.3.8/ChatGPT-Switcher-v4-1080p.mp4">«Один клик» · Скачать ролик в Full HD</a> &nbsp; · &nbsp; 36 секунд &nbsp; · &nbsp; 60 кадров/с
