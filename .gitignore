@@ -1,0 +1,42 @@
+# macOS and local build products
+.DS_Store
+._*
+*.app/
+*.dSYM/
+.build/
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Python and local browser runtime
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+browsers/
+
+# Personal configuration and sign-in data
+.env
+.env.*
+.auth/
+.codex/
+profiles/
+Limits/
+auth.json
+credentials*.json
+cookies*.json
+storage_state*.json
+*.key
+*.pem
+*.p12
+*.keychain*
+*.log
+local.accountswitcher.chatgpt.plist
+
+# Use release assets for bundles and full-size movies
+*.zip
+*.dmg
+*.mp4
+*.mov
